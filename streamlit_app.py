@@ -1,11 +1,13 @@
 import hashlib
 import random
-from datetime import date, datetime
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
+
+from ratings import compute_ratings, rating_tier
 
 st.set_page_config(
     page_title="Pickleball playgroup",
@@ -30,7 +32,7 @@ if not st.session_state.get("authenticated"):
         submitted = st.form_submit_button(
             "Enter the court",
             icon=":material/lock_open:",
-            use_container_width=True,
+            width="stretch",
             type="primary",
         )
     if submitted and pwd:
@@ -47,6 +49,7 @@ PLAYERS_PER_GAME = 4
 TODAY = datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
 DEFAULT_PLAYERS = ["Harrison", "Alex", "Sean", "Alanna", "David", "Ken", "Adel", "Jan"]
 GAME_COLS = ["Date", "Game", "Team A P1", "Team A P2", "Team B P1", "Team B P2", "Score A", "Score B"]
+
 
 # --- Fun stuff ---
 TEAM_NAMES_A = [
@@ -213,7 +216,7 @@ with st.sidebar:
     view_date = st.date_input("Date", value=datetime.now(ZoneInfo("America/Los_Angeles")).date())
     VIEW_DATE = view_date.isoformat()
     viewing_today = VIEW_DATE == TODAY
-    if st.button("Refresh data", icon=":material/refresh:", use_container_width=True):
+    if st.button("Refresh data", icon=":material/refresh:", width="stretch"):
         st.cache_data.clear()
         st.rerun()
 
@@ -300,7 +303,7 @@ with st.sidebar:
     st.header("🧑‍🤝‍🧑 Roster", divider=True)
 
     st.text_input("Add a player", placeholder="Name", key="new_player_input")
-    st.button("Add", icon=":material/person_add:", use_container_width=True, on_click=_on_add_player)
+    st.button("Add", icon=":material/person_add:", width="stretch", on_click=_on_add_player)
 
     if st.session_state.players:
         st.caption(f"{len(st.session_state.players)} players in roster")
@@ -311,7 +314,7 @@ with st.sidebar:
             placeholder="Select to remove…",
             key="remove_player_select",
         )
-        st.button("Remove", icon=":material/person_remove:", use_container_width=True, on_click=_on_remove_player)
+        st.button("Remove", icon=":material/person_remove:", width="stretch", on_click=_on_remove_player)
 
 # --- Main area ---
 GREETINGS = [
@@ -471,6 +474,8 @@ def generate_next_game(present_players: list[str], history: list[dict]) -> dict 
     }
 
 
+
+
 # --- Generate games ---
 if viewing_today:
     st.subheader("⚔️ Games")
@@ -556,9 +561,9 @@ def confirm_delete_game(game_num):
     st.write(f"Are you sure you want to delete **Game {game_num}**?")
     st.caption("This cannot be undone.")
     col_cancel, col_confirm = st.columns(2)
-    if col_cancel.button("Cancel", use_container_width=True):
+    if col_cancel.button("Cancel", width="stretch"):
         st.rerun()
-    if col_confirm.button("Yes, delete", type="primary", use_container_width=True):
+    if col_confirm.button("Yes, delete", type="primary", width="stretch"):
         _delete_game(game_num)
         st.rerun()
 
@@ -568,9 +573,9 @@ def confirm_reset_all():
     st.write(f"Are you sure you want to delete **all {len(schedule)} games** for **{VIEW_DATE}**?")
     st.caption("This cannot be undone.")
     col_cancel, col_confirm = st.columns(2)
-    if col_cancel.button("Cancel", use_container_width=True, key="reset_cancel"):
+    if col_cancel.button("Cancel", width="stretch", key="reset_cancel"):
         st.rerun()
-    if col_confirm.button("Yes, reset all", type="primary", use_container_width=True, key="reset_confirm"):
+    if col_confirm.button("Yes, reset all", type="primary", width="stretch", key="reset_confirm"):
         remaining = (
             games_df[games_df["Date"].astype(str) != VIEW_DATE]
             if not games_df.empty
@@ -669,7 +674,7 @@ if schedule:
                 submitted = st.form_submit_button(
                     "Save",
                     icon=":material/save:",
-                    use_container_width=True,
+                    width="stretch",
                 )
 
             if submitted:
@@ -738,3 +743,90 @@ if schedule:
             count_cols[i % len(count_cols)].caption(title)
 else:
     st.markdown("*🦗 No games yet... the court is lonely.*")
+
+# ---------------------------------------------------------------------------
+# Pickle Ratings — all-time, not filtered by VIEW_DATE
+# ---------------------------------------------------------------------------
+ratings_df, eval_df, eval_summary = compute_ratings(games_df)
+
+if not ratings_df.empty:
+    st.divider()
+    st.subheader("🏆 Pickle Ratings")
+
+    with st.expander("How do Pickle Ratings work?"):
+        st.markdown(
+            """
+**Your Pickle Rating (PR)** is a skill estimate based on every scored game
+you've played. It uses a TrueSkill-style Bayesian model — here's the gist:
+
+- Everyone starts at **2.50** (internally μ\u2009=\u200925).
+- After each game your rating updates based on three things:
+  1. **Did you win or lose?** Winners go up, losers go down.
+  2. **How strong was the opposition?** Beating higher-rated players earns more.
+  3. **Score margin** — a blowout moves ratings more than a nail-biter *(with
+     diminishing returns and a hard cap)*.
+- New players have high **uncertainty**, so their rating moves quickly
+  at first and stabilizes over time. Players with fewer than ~5 games show
+  as *Provisional* with a confidence indicator (Low / Medium / High).
+- Your displayed PR is your estimated skill level. Confidence tells you
+  how sure the system is — it starts Low and rises as you play more games.
+- **Team model:** Your team's strength is the sum of both partners' individual
+  ratings. Partner synergy is not yet modeled — a great pairing's success is
+  split equally between both players.
+
+*Ratings recalculate from the full game history on every page load, so
+editing a score immediately corrects all downstream ratings.*
+"""
+        )
+
+    # --- Metric cards (top section) ---
+    card_cols = st.columns(min(len(ratings_df), 4))
+    for i, row in ratings_df.iterrows():
+        col = card_cols[i % len(card_cols)]
+        tier = rating_tier(row["PR"], row["Provisional"])
+        trend_val = row["Trend"] if row["Trend"] != 0.0 else None
+        trend_str = f"{row['Trend']:+.2f}" if trend_val is not None else None
+        col.metric(
+            label=row["Player"],
+            value=f"{row['PR']:.2f}",
+            delta=trend_str,
+            help=f"Confidence: {row['Confidence']}  |  μ={row['Mu']:.2f}  σ={row['Sigma']:.2f}  |  {row['Wins']}W–{row['Losses']}L",
+        )
+        col.caption(f"{tier} · {row['Games']} games")
+
+    # --- Detailed table ---
+    display_df = ratings_df[
+        ["Player", "PR", "Wins", "Losses", "Win %", "Avg Diff", "Best Partner", "Games"]
+    ].copy()
+    display_df.rename(columns={"Avg Diff": "Avg Diff (pts)"}, inplace=True)
+    st.dataframe(
+        display_df,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "PR": st.column_config.NumberColumn(format="%.2f"),
+            "Win %": st.column_config.NumberColumn(format="%.1f%%"),
+            "Avg Diff (pts)": st.column_config.NumberColumn(format="%+.1f"),
+        },
+    )
+
+    # --- Model diagnostics ---
+    if eval_summary:
+        with st.expander("Model diagnostics"):
+            diag_cols = st.columns(3)
+            diag_cols[0].metric("Mean Log Loss", f"{eval_summary.get('mean_log_loss', '—')}")
+            diag_cols[1].metric("Mean Brier Score", f"{eval_summary.get('mean_brier', '—')}")
+            diag_cols[2].metric("Accuracy", f"{eval_summary.get('accuracy', '—')}%")
+
+            cal = eval_summary.get("calibration", [])
+            if cal:
+                st.caption("**Calibration** — predicted vs actual win rate by confidence bin")
+                st.dataframe(
+                    pd.DataFrame(cal),
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "Predicted": st.column_config.NumberColumn(format="%.1f%%"),
+                        "Actual": st.column_config.NumberColumn(format="%.1f%%"),
+                    },
+                )
